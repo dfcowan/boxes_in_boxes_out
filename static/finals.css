@@ -1,0 +1,81 @@
+.leader-card {
+  box-shadow: 0 0 0 2px var(--bs-primary);
+}
+
+.team-logo {
+  width: 56px;
+  height: 56px;
+  object-fit: cover;
+}
+
+.summary-logo {
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+}
+
+.team-total {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.player-table {
+  font-size: 0.875rem;
+  margin-bottom: 0;
+  table-layout: fixed;
+  width: 100%;
+}
+
+.player-table td,
+.player-table th {
+  padding: 0.3rem 0.25rem;
+  vertical-align: middle;
+}
+
+.player-table th:nth-child(1),
+.player-table td:nth-child(1) {
+  width: 2.9rem;
+  white-space: nowrap;
+}
+
+.player-table th:nth-child(2),
+.player-table td:nth-child(2) {
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.player-table th:nth-child(3),
+.player-table td:nth-child(3) {
+  width: 2.75rem;
+  white-space: nowrap;
+}
+
+.player-table th:nth-child(4),
+.player-table td:nth-child(4),
+.player-table th:nth-child(5),
+.player-table td:nth-child(5) {
+  width: 3.6rem;
+}
+
+.player-table .points {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+@media (max-width: 575.98px) {
+  .card-body {
+    padding: 0.75rem 0.5rem;
+  }
+
+  .player-table {
+    font-size: 0.82rem;
+  }
+}
+
+/* Four cards across on very wide screens gets tight; shrink the tables a bit. */
+@media (min-width: 1400px) {
+  .player-table {
+    font-size: 0.82rem;
+  }
+}
