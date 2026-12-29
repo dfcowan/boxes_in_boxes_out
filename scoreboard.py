@@ -1,10 +1,29 @@
-import json
-from espn_api.football import League, Player, Team, BoxPlayer, box_score
-from flask import Flask, request, jsonify, send_file, render_template
+import os
+import secrets
+import threading
+import time
+from datetime import datetime, timezone
+from functools import wraps
+
+from espn_api.football import League, Team
+from flask import Flask, Response, request, jsonify, render_template
+
+from finals_store import SLOT_NAMES, SLOT_POSITIONS, StorageError, get_store
+
 scoreboard = Flask(__name__)
 
 
-year = 2025
+year = 2026
+FINALS_WEEK = 17
+# How long a fetched ESPN league stays fresh before it is fetched again.
+ESPN_CACHE_SECONDS = 15
+
+FINALS_LEAGUES = [
+    {"league_id": 653771400, "name": "NFC East"},
+    {"league_id": 1020397, "name": "AFC West"},
+    {"league_id": 517497302, "name": "AFC South"},
+    {"league_id": 1953587261, "name": "NFC North"},
+]
 
 # A welcome message to test our server
 @scoreboard.route('/')
@@ -23,207 +42,375 @@ def eligibleForPosition(position: str, playerPosition: str):
 
     return False
 
-def printPlayer(position: str, player: Player, longestNameLength: int, week: int, showIds: bool):
-    html = ""
-    stats = player.stats[week]
+# --- Finals scoreboard ---------------------------------------------------
+# ESPN league objects are cached briefly so the scoreboard page's 20-second
+# refresh (and any number of viewers) does not turn into an ESPN request per
+# viewer per refresh. The finals configuration (selected teams/lineups) is
+# cached in memory by finals_store, hitting JsonStorage only when it has not
+# been loaded yet or when an admin saves a new one.
 
-    actual = 0
-    if "points" in stats.keys():
-        actual = stats["points"]
-
-    html += "<tr>"
-    html += "<td>" + position + "</td>"
-
-    if showIds:
-        htmlTxt = "<td>{} {}</td><td>{}</td>"
-        html += htmlTxt.format(player.playerId, player.name, player.proTeam)
-    else:
-        htmlTxt = "<td><span title='{}'>{}</span></td><td>{}</td>"
-        html += htmlTxt.format(player.playerId, player.name, player.proTeam)
-
-    txt = "{} {} {} ({})"
-    txt = txt.format(position.ljust(4), player.name, player.proTeam, player.playerId).ljust(longestNameLength)
+_espn_lock = threading.Lock()
+_espn_cache = {"leagues": None, "fetched_at": None, "fetched_at_mono": None}
 
 
-    txt += "{:10.2f} {:10.2f}"
-    print(txt.format(stats["projected_points"], actual))
+def get_finals_leagues():
+    """Return (leagues_by_id, fetched_at_datetime, stale).
 
-    htmlTxt = "<td style='text-align: right;'>{:10.2f}</td><td style='text-align: right;'>{:10.2f}</td>"
-    html += htmlTxt.format(stats["projected_points"], actual)
+    Raises whatever ESPN raises if there is no cached data to fall back on.
+    """
+    with _espn_lock:
+        cache = _espn_cache
+        if (
+            cache["leagues"] is not None
+            and time.monotonic() - cache["fetched_at_mono"] < ESPN_CACHE_SECONDS
+        ):
+            return cache["leagues"], cache["fetched_at"], False
+        try:
+            leagues = {
+                meta["league_id"]: League(league_id=meta["league_id"], year=year)
+                for meta in FINALS_LEAGUES
+            }
+        except Exception:
+            if cache["leagues"] is not None:
+                scoreboard.logger.warning(
+                    "ESPN fetch failed; serving cached finals data from %s",
+                    cache["fetched_at"],
+                )
+                return cache["leagues"], cache["fetched_at"], True
+            raise
+        cache["leagues"] = leagues
+        cache["fetched_at"] = datetime.now(timezone.utc)
+        cache["fetched_at_mono"] = time.monotonic()
+        return leagues, cache["fetched_at"], False
 
-    html += "</tr>"
 
-    return html
+def _player_points(player, week):
+    stats = {}
+    if player is not None:
+        stats = getattr(player, "stats", {}).get(week, {}) or {}
+    projected = float(stats.get("projected_points") or 0)
+    actual = float(stats.get("points") or 0)
+    return round(projected, 2), round(actual, 2)
 
-def printTeam(team: Team, lineup: list[int], week: int, showIds: bool):
-    html = "<div style='border: 1px solid black;'>"
-    html += "<h2>" + team.team_name + "</h2>"
-    print(team.team_name)
 
-    txt = ""
-    txt = txt.ljust(len(team.team_name), "=")
-    print(txt)
-    print()
+def _serialize_player(player, slot, week, missing=False):
+    projected, actual = _player_points(player, week)
+    return {
+        "playerId": player.playerId if player is not None else None,
+        "name": player.name if player is not None else "Unknown player",
+        "proTeam": player.proTeam if player is not None else "",
+        "position": getattr(player, "position", "") if player is not None else "",
+        "slot": slot,
+        "projected": projected,
+        "actual": actual,
+        "missing": missing,
+    }
 
-    longestNameLength = 0
+
+def _owner_name(team):
+    owners = getattr(team, "owners", []) or []
+    names = []
+    for owner in owners:
+        if isinstance(owner, dict):
+            name = f"{owner.get('firstName', '')} {owner.get('lastName', '')}".strip()
+            if name:
+                names.append(name)
+    return ", ".join(names)
+
+
+def build_team_payload(league_meta, league, entry, week):
+    team_id = entry["teamId"]
+    lineup_config = entry["lineup"]
+    team = None
+    if league is not None:
+        team = next((t for t in league.teams if t.team_id == team_id), None)
+
+    payload = {
+        "leagueId": league_meta["league_id"],
+        "leagueName": league_meta["name"],
+        "teamId": team_id,
+        "teamName": team.team_name if team is not None else "Team not found",
+        "logoUrl": team.logo_url if team is not None else "",
+        "owner": _owner_name(team) if team is not None else "",
+        "found": team is not None,
+        "lineup": [],
+        "bench": [],
+        "totals": {"projected": 0.0, "actual": 0.0},
+    }
+    if team is None:
+        for slot in SLOT_NAMES:
+            missing = _serialize_player(None, slot, week, missing=True)
+            missing["playerId"] = lineup_config.get(slot)
+            payload["lineup"].append(missing)
+        return payload
+
+    roster_by_id = {player.playerId: player for player in team.roster}
+    lineup_ids = set()
+    total_projected = 0.0
+    total_actual = 0.0
+    for slot in SLOT_NAMES:
+        player_id = lineup_config.get(slot)
+        lineup_ids.add(player_id)
+        player = roster_by_id.get(player_id)
+        entry_player = _serialize_player(player, slot, week, missing=player is None)
+        if player is None:
+            entry_player["playerId"] = player_id
+        payload["lineup"].append(entry_player)
+        total_projected += entry_player["projected"]
+        total_actual += entry_player["actual"]
+
     for player in team.roster:
-        txt = "FLEX {} {} ({})"
-        txt = txt.format(player.name, player.proTeam, player.playerId)
+        if player.playerId not in lineup_ids:
+            payload["bench"].append(_serialize_player(player, None, week))
 
-        if len(txt) > longestNameLength:
-            longestNameLength = len(txt)
+    payload["totals"] = {
+        "projected": round(total_projected, 2),
+        "actual": round(total_actual, 2),
+    }
+    return payload
 
-    html += "<table>"
-    html += "<tr>"
-    html += "<td colspan='10'>"
-    html += "<h3>Lineup</h3>"
-    html += "</td>"
-    html += "</tr>"
-    html += "<tr>"
-    html += "<th>Pos.</th>"
-    html += "<th>Player</th>"
-    html += "<th>Team</th>"
-    html += "<th style='text-align: right;'>Proj.</th>"
-    html += "<th style='text-align: right;'>Act.</th>"
-    html += "</tr>"
-    txt = "Lineup"
-    txt = txt.ljust(longestNameLength)
-    txt += "     Proj.       Act."
-    print(txt)
 
-    width = len(txt)
-    txt = ""
-    txt = txt.ljust(width, "-")
-    print(txt)
-
-    printedLineup = []
-    positions = ["QB", "RB", "RB", "WR", "WR", "TE", "FLEX", "OP", "D/ST"]
-
-    totalProjected = 0.0
-    totalActual = 0.0
-    for position in positions:
-        for player in team.roster:
-            if player.playerId in lineup and eligibleForPosition(position, player.position) and not(player.playerId in printedLineup):
-                html += printPlayer(position, player, longestNameLength, week, showIds)
-                stats = player.stats[week]
-
-                totalProjected += stats["projected_points"]
-                if "points" in stats.keys():
-                    totalActual += stats["points"]
-
-                printedLineup.append(player.playerId)
-                break
-
-    html += "<tr>"
-    html += "<th colspan='3' style='text-align: right;'>Total</th>"
-    htmlTxt = "<th style='text-align: right;'>{:10.2f}</th><th style='text-align: right;'>{:10.2f}</th>"
-    html += htmlTxt.format(totalProjected, totalActual)
-    html += "</tr>"
-    txt = "Total:"
-    txt = txt.rjust(longestNameLength)
-    txt += "{:10.2f} {:10.2f}"
-    print(txt.format(totalProjected, totalActual))
-
-    html += "<tr>"
-    html += "<td colspan='10'>"
-    html += "<h3>Bench</h3>"
-    html += "</td>"
-    html += "</tr>"
-    html += "<tr>"
-    html += "<th>Pos.</th>"
-    html += "<th>Player</th>"
-    html += "<th>Team</th>"
-    html += "<th style='text-align: right;'>Proj.</th>"
-    html += "<th style='text-align: right;'>Act.</th>"
-    html += "</tr>"
-    print()
-    txt = "Bench"
-    txt = txt.ljust(longestNameLength)
-    txt += "     Proj.       Act."
-    print(txt)
-
-    width = len(txt)
-    txt = ""
-    txt = txt.ljust(width, "-")
-    print(txt)
-    for player in team.roster:
-        if not(player.playerId in lineup):
-            html += printPlayer(player.position, player, longestNameLength, week, showIds)
-
-    html += "</table>"
-    html += "</div>"
-    return html
-
-# @scoreboard.route('/finalsScoreboardV2', methods=['GET'])
-# def finalsScoreboardV2():
-#     return render_template('finalsScoreboard.html')
+def build_finals_payload():
+    store = get_store()
+    config = store.get_config()
+    leagues, fetched_at, stale = get_finals_leagues()
+    teams = []
+    for meta in FINALS_LEAGUES:
+        entry = config["leagues"][str(meta["league_id"])]
+        teams.append(
+            build_team_payload(meta, leagues.get(meta["league_id"]), entry, FINALS_WEEK)
+        )
+    return {
+        "week": FINALS_WEEK,
+        "year": year,
+        "generatedAt": fetched_at.isoformat(),
+        "stale": stale,
+        "storageLoaded": store.loaded,
+        "teams": teams,
+    }
 
 
 @scoreboard.route('/finalsScoreboard', methods=['GET'])
 def finalsScoreboard():
-    week = 17
+    show_ids = request.args.get('showIds', '').strip().lower() in (
+        '1', 'true', 'yes', 'on',
+    )
+    return render_template('finalsScoreboard.html', showIds=show_ids)
 
-    showIds = request.args.get('showIds', type=bool)
 
-    rep = "<html>"
-    rep += "<meta name='viewport' content='width=device-width'>"
-    rep += "<body>"
-    rep += "<h1>Boxes In, Boxes Out<br>World Championship</h1>"
+@scoreboard.route('/api/finalsScoreboard', methods=['GET'])
+def finalsScoreboardApi():
+    try:
+        return jsonify(build_finals_payload())
+    except Exception as exc:
+        scoreboard.logger.warning("finals scoreboard unavailable: %s", exc)
+        return jsonify(error="ESPN data unavailable", detail=str(exc)), 502
 
-    rep += "<table>"
-    rep += "<tr>"
-    rep += "<td>"
-    leagueNFCEast = League(league_id=653771400, year=year)
-    teamEast = leagueNFCEast.teams[2]
-    lineupEast = [3046779, 4240657, 4360516, 4258173, 4430878, 3046439, 4567048, 4432577, -16034]
-    rep += printTeam(teamEast, lineupEast, week, showIds)
-    rep += "</td>"
-    rep += "</tr>"
 
-    rep += "<tr>"
-    rep += "<td>"
-    leagueAFCWest = League(league_id=1020397, year=year)
-    teamWest = leagueAFCWest.teams[2]
-    lineupWest = [3046779, 4239996, 4596448, 4426515, 4361370, 4361307, 4567048, 4038941, -16007]
-    rep += printTeam(teamWest, lineupWest, week, showIds)
-    rep += "</td>"
-    rep += "</tr>"
+def _admin_not_configured():
+    if request.path.startswith('/api/'):
+        return jsonify(
+            error="Admin is not configured (ADMIN_PASSWORD is not set)"
+        ), 503
+    return "Admin is not configured (ADMIN_PASSWORD is not set)", 503
 
-    rep += "<tr>"
-    rep += "<td>"
-    leagueAFCSouth = League(league_id=517497302, year=year)
-    teamSouth = leagueAFCSouth.teams[7]
-    lineupSouth = [2578570, 3043078, 4379399, 4430878, 3886598, 3929645, 4568490, 4361741, -16021]
-    rep += printTeam(teamSouth, lineupSouth, week, showIds)
-    rep += "</td>"
-    rep += "</tr>"
 
-    rep += "<tr>"
-    rep += "<td>"
-    leagueNFCNorth = League(league_id=1953587261, year=year)
-    teamNorth = leagueNFCNorth.teams[0]
-    lineupNorth = [4431452, 4596448, 4890973, 4430878, 3915416, 4430539, 3886598, 4431611, -16007]
-    rep += printTeam(teamNorth, lineupNorth, week, showIds)
-    rep += "</td>"
-    rep += "</tr>"
-    rep += "</table>"
+def require_admin(view):
+    """HTTP Basic auth for /admin and its API. Any username works; only the
+    password is checked against the ADMIN_PASSWORD environment variable."""
 
-    rep += "</body>"
-    rep += "<style>"
-    rep += "table {"
-    rep += "width: 100%;"
-    rep += "}"
-    rep += "td {"
-    rep += "padding: 5px;"
-    rep += "}"
-    rep += "th {"
-    rep += "padding: 5px;"
-    rep += "text-align: left;"
-    rep += "}"
-    rep += "</style>"
-    rep += "</html>"
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        expected = os.environ.get("ADMIN_PASSWORD", "")
+        if not expected:
+            return _admin_not_configured()
+        auth = request.authorization
+        if auth is None or not secrets.compare_digest(auth.password or "", expected):
+            return Response(
+                "Authentication required",
+                401,
+                {"WWW-Authenticate": 'Basic realm="Boxes in Boxes Out Admin", charset="UTF-8"'},
+            )
+        return view(*args, **kwargs)
 
-    return rep
+    return wrapper
+
+
+@scoreboard.route('/admin', methods=['GET'])
+@require_admin
+def finalsAdmin():
+    return render_template('finalsAdmin.html')
+
+
+@scoreboard.route('/api/admin/finals', methods=['GET'])
+@require_admin
+def finalsAdminApi():
+    store = get_store()
+    config = store.get_config()
+    try:
+        leagues, fetched_at, stale = get_finals_leagues()
+    except Exception as exc:
+        scoreboard.logger.warning("admin finals data unavailable: %s", exc)
+        return jsonify(error="ESPN data unavailable", detail=str(exc)), 502
+
+    leagues_data = []
+    for meta in FINALS_LEAGUES:
+        league = leagues.get(meta["league_id"])
+        teams = []
+        if league is not None:
+            for team in league.teams:
+                teams.append({
+                    "teamId": team.team_id,
+                    "teamName": team.team_name,
+                    "logoUrl": team.logo_url,
+                    "owner": _owner_name(team),
+                    "players": [
+                        {
+                            "playerId": player.playerId,
+                            "name": player.name,
+                            "proTeam": player.proTeam,
+                            "position": player.position,
+                        }
+                        for player in team.roster
+                    ],
+                })
+        leagues_data.append({
+            "leagueId": meta["league_id"],
+            "name": meta["name"],
+            "teams": teams,
+        })
+
+    status = store.status()
+    return jsonify({
+        "week": FINALS_WEEK,
+        "year": year,
+        "generatedAt": fetched_at.isoformat(),
+        "stale": stale,
+        "storageLoaded": status["loaded"],
+        "storageError": status["error"],
+        "config": config,
+        "leagues": leagues_data,
+    })
+
+
+def validate_finals_config(payload, leagues_by_id):
+    """Validate an admin save against current ESPN rosters.
+
+    Returns (normalized_config, errors). normalized_config is None when
+    errors is non-empty.
+    """
+    errors = []
+    if not isinstance(payload, dict) or not isinstance(payload.get("leagues"), dict):
+        return None, ["Request body must be a JSON object with a 'leagues' object"]
+
+    leagues_in = payload["leagues"]
+    normalized = {}
+    for meta in FINALS_LEAGUES:
+        league_id = meta["league_id"]
+        label = meta["name"]
+        entry = leagues_in.get(str(league_id))
+        if entry is None:
+            errors.append(f"{label}: missing league entry")
+            continue
+        if not isinstance(entry, dict):
+            errors.append(f"{label}: league entry must be an object")
+            continue
+
+        league = leagues_by_id.get(league_id)
+        team_id_raw = entry.get("teamId")
+        if isinstance(team_id_raw, bool):
+            errors.append(f"{label}: teamId must be an integer")
+            continue
+        try:
+            team_id = int(team_id_raw)
+        except (TypeError, ValueError):
+            errors.append(f"{label}: teamId must be an integer")
+            continue
+        team = None
+        if league is not None:
+            team = next((t for t in league.teams if t.team_id == team_id), None)
+        if team is None:
+            errors.append(f"{label}: team {team_id} not found in league")
+            continue
+
+        lineup_in = entry.get("lineup")
+        if not isinstance(lineup_in, dict):
+            errors.append(f"{label}: lineup must be an object keyed by slot")
+            continue
+        for slot in lineup_in:
+            if slot not in SLOT_NAMES:
+                errors.append(f"{label}: unknown lineup slot '{slot}'")
+
+        roster_by_id = {player.playerId: player for player in team.roster}
+        seen = {}
+        lineup = {}
+        for slot in SLOT_NAMES:
+            if slot not in lineup_in:
+                errors.append(f"{label} ({team.team_name}): missing slot {slot}")
+                continue
+            raw = lineup_in[slot]
+            if isinstance(raw, bool):
+                errors.append(f"{label} ({team.team_name}) {slot}: playerId must be an integer")
+                continue
+            try:
+                player_id = int(raw)
+            except (TypeError, ValueError):
+                errors.append(f"{label} ({team.team_name}) {slot}: playerId must be an integer")
+                continue
+            lineup[slot] = player_id
+            if player_id in seen:
+                errors.append(
+                    f"{label} ({team.team_name}): player {player_id} selected for "
+                    f"both {seen[player_id]} and {slot} (duplicate selection)"
+                )
+                continue
+            seen[player_id] = slot
+            player = roster_by_id.get(player_id)
+            if player is None:
+                errors.append(
+                    f"{label} ({team.team_name}) {slot}: player {player_id} is not "
+                    "on this team's roster"
+                )
+            elif not eligibleForPosition(SLOT_POSITIONS[slot], player.position):
+                errors.append(
+                    f"{label} ({team.team_name}) {slot}: {player.name} "
+                    f"({player.position}) is not eligible at {slot}"
+                )
+        normalized[str(league_id)] = {"teamId": team_id, "lineup": lineup}
+
+    if errors:
+        return None, errors
+    return {"leagues": normalized}, []
+
+
+@scoreboard.route('/api/admin/finals', methods=['POST', 'PUT'])
+@require_admin
+def finalsAdminSaveApi():
+    if not request.is_json:
+        return jsonify(error="Save requests must have a JSON body"), 415
+    payload = request.get_json(silent=True)
+    if payload is None:
+        return jsonify(error="Request body must be valid JSON"), 400
+
+    try:
+        leagues, _fetched_at, _stale = get_finals_leagues()
+    except Exception as exc:
+        scoreboard.logger.warning("admin finals save unavailable: %s", exc)
+        return jsonify(error="ESPN data unavailable", detail=str(exc)), 502
+
+    normalized, errors = validate_finals_config(payload, leagues)
+    if errors:
+        return jsonify(error="Invalid finals configuration", errors=errors), 400
+
+    try:
+        saved = get_store().save_config(normalized)
+    except StorageError as exc:
+        return jsonify(error=str(exc)), 502
+    return jsonify(ok=True, config=saved)
+
+
+
+
 
 @scoreboard.route('/boxScores', methods=['GET'])
 def boxScores():

@@ -1,1 +1,1 @@
-web: gunicorn scoreboard:scoreboard
+web: gunicorn --workers 1 --threads 8 scoreboard:scoreboard
