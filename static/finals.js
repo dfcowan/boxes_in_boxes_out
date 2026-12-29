@@ -58,10 +58,7 @@
     );
   }
 
-  function teamCard(team, leaderLabel) {
-    var leaderBadge = leaderLabel
-      ? ' <span class="badge bg-primary">' + esc(leaderLabel) + "</span>"
-      : "";
+  function teamCard(team) {
     var logo = team.logoUrl
       ? '<img src="' + esc(team.logoUrl) + '" alt="" class="team-logo rounded flex-shrink-0">'
       : "";
@@ -73,11 +70,11 @@
 
     return (
       '<div class="col-12 col-md-6 col-xxl-3">' +
-      '<div class="card h-100' + (leaderLabel ? " leader-card" : "") + '">' +
+      '<div class="card h-100">' +
       '<div class="card-header d-flex justify-content-between align-items-center gap-2">' +
       '<div class="d-flex align-items-center gap-2 min-w-0">' +
       logo +
-      '<div class="min-w-0"><h2 class="h5 mb-0">' + esc(team.teamName) + leaderBadge + "</h2>" +
+      '<div class="min-w-0"><h2 class="h5 mb-0">' + esc(team.teamName) + "</h2>" +
       owner +
       '<div class="text-muted small">' + esc(team.leagueName) + "</div></div></div>" +
       '<div class="text-end team-total">' +
@@ -92,22 +89,19 @@
     );
   }
 
-  function summaryCard(team, leaderLabel) {
+  function summaryCard(team) {
     var logo = team.logoUrl
       ? '<img src="' + esc(team.logoUrl) + '" alt="" class="summary-logo rounded flex-shrink-0">'
-      : "";
-    var leaderBadge = leaderLabel
-      ? ' <span class="badge bg-primary">' + esc(leaderLabel) + "</span>"
       : "";
 
     return (
       '<div class="col-12">' +
-      '<div class="card' + (leaderLabel ? " leader-card" : "") + '">' +
+      '<div class="card">' +
       '<div class="card-body py-2 px-3 d-flex justify-content-between align-items-center gap-2">' +
       '<div class="d-flex align-items-center gap-2 min-w-0">' +
       logo +
       '<div class="min-w-0">' +
-      '<div class="fw-semibold text-truncate">' + esc(team.teamName) + leaderBadge + "</div>" +
+      '<div class="fw-semibold text-truncate">' + esc(team.teamName) + "</div>" +
       '<div class="text-muted small text-truncate">' + esc(team.leagueName) + "</div>" +
       "</div></div>" +
       '<div class="text-end team-total">' +
@@ -116,27 +110,37 @@
     );
   }
 
+  var DIVISION_ORDER = ["North", "East", "South", "West"];
+
+  function divisionRank(leagueName) {
+    var name = String(leagueName || "");
+    for (var i = 0; i < DIVISION_ORDER.length; i++) {
+      if (name.indexOf(DIVISION_ORDER[i]) !== -1) return i;
+    }
+    return DIVISION_ORDER.length;
+  }
+
   function render(data) {
     var summary = document.getElementById("summary");
     var container = document.getElementById("teams");
     var teams = data.teams || [];
 
-    var leaderIndex = -1;
-    var leaderLabel = "";
-    if (teams.length) {
-      var byActual = Math.max.apply(null, teams.map(function (t) { return t.totals.actual; }));
-      if (byActual > 0) {
-        leaderIndex = teams.findIndex(function (t) { return t.totals.actual === byActual; });
-        leaderLabel = "Leader";
-      }
-    }
+    var detailTeams = teams.slice().sort(function (a, b) {
+      return divisionRank(a.leagueName) - divisionRank(b.leagueName);
+    });
 
-    summary.innerHTML = teams
-      .map(function (team, i) { return summaryCard(team, i === leaderIndex ? leaderLabel : ""); })
+    var summaryTeams = teams.slice().sort(function (a, b) {
+      var diff = (b.totals.actual || 0) - (a.totals.actual || 0);
+      if (diff !== 0) return diff;
+      return divisionRank(a.leagueName) - divisionRank(b.leagueName);
+    });
+
+    summary.innerHTML = summaryTeams
+      .map(function (team) { return summaryCard(team); })
       .join("");
 
-    container.innerHTML = teams
-      .map(function (team, i) { return teamCard(team, i === leaderIndex ? leaderLabel : ""); })
+    container.innerHTML = detailTeams
+      .map(function (team) { return teamCard(team); })
       .join("");
 
     var when = data.generatedAt ? new Date(data.generatedAt) : null;

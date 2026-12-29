@@ -225,9 +225,35 @@
       });
   }
 
+  function showSaveStatus(type, messages) {
+    var el = document.getElementById("saveStatus");
+    el.className = "alert alert-" + type + " mb-0 py-2";
+    el.innerHTML = "";
+    (Array.isArray(messages) ? messages : [messages]).forEach(function (msg, i) {
+      var div = document.createElement("div");
+      div.textContent = msg;
+      if (i > 0) div.className = "mt-1";
+      el.appendChild(div);
+    });
+  }
+
+  function hideSaveStatus() {
+    document.getElementById("saveStatus").className = "alert mb-0 py-2 d-none";
+  }
+
+  document.getElementById("adminForm").addEventListener("change", function () {
+    hideSaveStatus();
+  });
+
   document.getElementById("adminForm").addEventListener("submit", function (event) {
     event.preventDefault();
-    hideAlert();
+    var saveButton = document.getElementById("saveButton");
+    if (saveButton.disabled) return;
+    hideSaveStatus();
+    var originalText = saveButton.textContent;
+    saveButton.disabled = true;
+    saveButton.textContent = "Saving…";
+
     var config = collectConfig();
     fetch("/api/admin/finals", {
       method: "PUT",
@@ -244,17 +270,21 @@
           var messages = result.data.errors && result.data.errors.length
             ? result.data.errors
             : [result.data.error || ("Save failed (HTTP " + result.status + ")")];
-          showAlert("danger", messages);
+          showSaveStatus("danger", messages);
           return;
         }
-        showAlert("success", "Finals teams and lineups saved.");
+        showSaveStatus("success", "Finals teams and lineups saved.");
         if (adminData) {
           adminData.config = result.data.config;
           adminData.storageLoaded = true;
         }
       })
       .catch(function () {
-        showAlert("danger", "Save failed — the server could not be reached.");
+        showSaveStatus("danger", "Save failed — the server could not be reached.");
+      })
+      .finally(function () {
+        saveButton.disabled = false;
+        saveButton.textContent = originalText;
       });
   });
 
