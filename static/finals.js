@@ -101,8 +101,8 @@
       : "";
 
     return (
-      '<div class="col-12 col-sm-6 col-lg-3">' +
-      '<div class="card h-100' + (leaderLabel ? " leader-card" : "") + '">' +
+      '<div class="col-12">' +
+      '<div class="card' + (leaderLabel ? " leader-card" : "") + '">' +
       '<div class="card-body py-2 px-3 d-flex justify-content-between align-items-center gap-2">' +
       '<div class="d-flex align-items-center gap-2 min-w-0">' +
       logo +
