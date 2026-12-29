@@ -91,8 +91,9 @@
 
   function summaryCard(team) {
     var logo = team.logoUrl
-      ? '<img src="' + esc(team.logoUrl) + '" alt="" class="summary-logo rounded flex-shrink-0">'
+      ? '<img src="' + esc(team.logoUrl) + '" alt="" class="team-logo rounded flex-shrink-0">'
       : "";
+    var owner = team.owner ? '<div class="text-muted small text-truncate">' + esc(team.owner) + "</div>" : "";
 
     return (
       '<div class="col-12">' +
@@ -101,7 +102,8 @@
       '<div class="d-flex align-items-center gap-2 min-w-0">' +
       logo +
       '<div class="min-w-0">' +
-      '<div class="fw-semibold text-truncate">' + esc(team.teamName) + "</div>" +
+      '<h2 class="h5 mb-0 text-truncate">' + esc(team.teamName) + "</h2>" +
+      owner +
       '<div class="text-muted small text-truncate">' + esc(team.leagueName) + "</div>" +
       "</div></div>" +
       '<div class="text-end team-total">' +

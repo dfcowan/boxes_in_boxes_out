@@ -4,12 +4,6 @@
   object-fit: cover;
 }
 
-.summary-logo {
-  width: 36px;
-  height: 36px;
-  object-fit: cover;
-}
-
 .team-total {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
